@@ -236,9 +236,10 @@ impl Room {
     }
 
     pub fn set_mode(&mut self, mode: String) {
-        let ok = (mode.starts_with("ffa") || mode.starts_with('t'))
-            && mode.len() == 4
-            && (2..=8).contains(&mode[3..].parse::<u8>().unwrap_or(0));
+        let ok = matches!(
+            mode.as_str(),
+            "ffa2" | "ffa4" | "ffa6" | "ffa8" | "t2" | "t4" | "t8"
+        );
         if !ok {
             return;
         }
