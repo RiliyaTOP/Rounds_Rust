@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rounds 3D</title>
+<style>
+  :root {
+    --neon: #5ac8fa;
+    --neon2: #ff6b35;
+    --bg: #0a0c14;
+    --panel: rgba(16, 20, 34, 0.92);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+  body {
+    background: radial-gradient(1200px 600px at 50% -10%, #141a30 0%, var(--bg) 60%);
+    color: #dfe6f3;
+    font-family: "Cascadia Mono", "JetBrains Mono", Consolas, monospace;
+    display: flex; align-items: center; justify-content: center;
+    overflow: hidden;
+  }
+  #wrap { position: relative; width: min(96vw, 110vh * 16 / 9); }
+  #canvas {
+    display: block; width: 100%;
+    image-rendering: pixelated;
+    border: 1px solid #232a44;
+    border-radius: 8px;
+    box-shadow: 0 0 40px rgba(90, 200, 250, 0.12), 0 10px 40px rgba(0,0,0,0.6);
+    cursor: crosshair;
+    background: #0a0c14;
+  }
+  .hidden { display: none !important; }
+
+  /* ---------- HUD ---------- */
+  #hud { position: absolute; inset: 0; pointer-events: none; }
+  #scores {
+    position: absolute; top: 8px; left: 50%; transform: translateX(-50%);
+    display: flex; gap: 10px; font-size: 13px; white-space: nowrap;
+  }
+  #scores .sc {
+    background: rgba(0,0,0,0.55); border: 1px solid #2a3352; border-radius: 6px;
+    padding: 2px 8px;
+  }
+  #scores .sc.me { border-color: #fff; }
+  #scores .sc.blue { color: #7db8ff; }
+  #scores .sc.orange { color: #ff9a6b; }
+  #scores .sep { color: #667; align-self: center; }
+  #roundinfo {
+    position: absolute; top: 8px; right: 10px; font-size: 12px; color: #9aa7c7;
+    background: rgba(0,0,0,0.45); padding: 2px 8px; border-radius: 6px;
+  }
+  #bannerwrap {
+    position: absolute; top: 26%; left: 0; right: 0; text-align: center;
+  }
+  #banner {
+    font-size: 34px; font-weight: 800; letter-spacing: 4px;
+    color: var(--neon); text-shadow: 0 0 18px rgba(90,200,250,0.8);
+  }
+  #sub { font-size: 14px; color: #aab6d8; margin-top: 6px; }
+  #hpwrap {
+    position: absolute; left: 12px; bottom: 12px; display: flex; align-items: center; gap: 8px;
+  }
+  #hpbarbg {
+    width: 160px; height: 14px; background: rgba(0,0,0,0.6);
+    border: 1px solid #2a3352; border-radius: 7px; overflow: hidden;
+  }
+  #hpbar {
+    height: 100%; width: 100%;
+    background: linear-gradient(90deg, #37d67a, #7ee787);
+    transition: width 0.15s;
+  }
+  #hpnum { font-size: 15px; font-weight: 700; }
+  #shieldpips { color: #78dcff; font-size: 14px; letter-spacing: 2px; }
+  #chips {
+    position: absolute; right: 12px; bottom: 12px; display: flex; gap: 6px; flex-wrap: wrap;
+    justify-content: flex-end; max-width: 45%;
+  }
+  .chip {
+    background: rgba(20, 26, 48, 0.9); border: 1px solid #3a4a7a; color: #bcd0ff;
+    border-radius: 6px; padding: 3px 8px; font-size: 11px;
+  }
+  #toasts {
+    position: absolute; top: 44px; left: 50%; transform: translateX(-50%);
+    display: flex; flex-direction: column; gap: 4px; align-items: center;
+  }
+  .toast {
+    background: rgba(10, 14, 26, 0.92); border: 1px solid #3a4a7a; border-radius: 6px;
+    padding: 4px 12px; font-size: 12px; color: #cfe0ff;
+    animation: fadein 0.15s ease-out;
+  }
+  @keyframes fadein { from { opacity: 0; transform: translateY(-6px); } }
+  #hint {
+    position: absolute; bottom: 34px; left: 50%; transform: translateX(-50%);
+    font-size: 11px; color: #6b7899; white-space: nowrap;
+  }
+
+  /* ---------- лобби ---------- */
+  #menu {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 10px;
+    background: rgba(6, 8, 16, 0.72); border-radius: 8px;
+  }
+  #menu h1 {
+    font-size: 42px; letter-spacing: 8px; color: var(--neon);
+    text-shadow: 0 0 24px rgba(90,200,250,0.9);
+  }
+  #menu .sub2 { color: #8fa0c8; font-size: 12px; margin-top: -6px; }
+  #status { font-size: 12px; color: #7ee787; }
+  #menu label { font-size: 13px; color: #9aa7c7; display: flex; align-items: center; gap: 8px; }
+  #menu input, #menu select {
+    background: #10152a; color: #dfe6f3; border: 1px solid #2a3352; border-radius: 6px;
+    padding: 5px 8px; font-family: inherit; font-size: 13px;
+  }
+  #menu input:focus, #menu select:focus { outline: 1px solid var(--neon); }
+  .chk { cursor: pointer; }
+  #votes { display: flex; flex-direction: column; gap: 4px; align-items: center; }
+  .vlabel { font-size: 12px; color: #9aa7c7; }
+  .votebtn {
+    background: #10152a; color: #bcd0ff; border: 1px solid #2a3352; border-radius: 6px;
+    padding: 4px 10px; font-family: inherit; font-size: 12px; cursor: pointer; min-width: 190px;
+  }
+  .votebtn:hover { border-color: var(--neon); }
+  .votebtn.active { border-color: var(--neon); background: #16324a; color: #fff; }
+  #votes { flex-direction: row; flex-wrap: wrap; justify-content: center; }
+  #plist {
+    list-style: none; display: flex; flex-wrap: wrap; gap: 6px; justify-content: center;
+    max-width: 560px;
+  }
+  #plist li {
+    background: rgba(16, 21, 42, 0.9); border: 1px solid #2a3352; border-radius: 6px;
+    padding: 3px 10px; font-size: 12px;
+  }
+  #plist li.me { border-color: #fff; }
+  #startbtn {
+    margin-top: 6px; background: linear-gradient(180deg, #2bb3f5, #1a86c9);
+    border: none; color: #04121c; font-weight: 800; font-size: 17px; letter-spacing: 2px;
+    border-radius: 8px; padding: 10px 34px; cursor: pointer;
+    box-shadow: 0 0 22px rgba(90,200,250,0.45);
+  }
+  #startbtn:disabled { background: #2a3352; color: #667; box-shadow: none; cursor: default; }
+
+  /* ---------- оверлеи ---------- */
+  .overlay {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 16px;
+    background: rgba(6, 8, 16, 0.78); border-radius: 8px;
+  }
+  .overlay h2 { color: var(--neon); letter-spacing: 4px; text-shadow: 0 0 18px rgba(90,200,250,0.8); }
+  #cardopts { display: flex; gap: 14px; }
+  .cardbtn {
+    width: 190px; min-height: 120px; padding: 14px;
+    background: linear-gradient(180deg, #141b36, #0d1226);
+    border: 1px solid #3a4a7a; border-radius: 10px; color: #dfe6f3;
+    font-family: inherit; font-size: 13px; cursor: pointer; white-space: pre-line;
+    transition: transform 0.1s, border-color 0.1s;
+  }
+  .cardbtn:hover { transform: translateY(-4px); border-color: var(--neon); box-shadow: 0 6px 20px rgba(90,200,250,0.25); }
+  #overtext { font-size: 16px; color: #cfe0ff; }
+  #restartbtn {
+    background: #10152a; border: 1px solid var(--neon); color: var(--neon);
+    border-radius: 8px; padding: 8px 24px; font-family: inherit; font-size: 14px; cursor: pointer;
+  }
+
+  #musbtn {
+    position: absolute; top: 8px; left: 10px; z-index: 5;
+    background: rgba(10, 14, 26, 0.8); border: 1px solid #2a3352; border-radius: 6px;
+    color: #dfe6f3; font-size: 15px; padding: 3px 8px; cursor: pointer;
+  }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="canvas" width="640" height="360"></canvas>
+
+  <div id="hud" class="hidden">
+    <div id="scores"></div>
+    <div id="roundinfo"></div>
+    <div id="bannerwrap">
+      <div id="banner" class="hidden"></div>
+      <div id="sub"></div>
+    </div>
+    <div id="hpwrap">
+      <div id="hpbarbg"><div id="hpbar"></div></div>
+      <span id="hpnum">100</span>
+      <span id="shieldpips"></span>
+    </div>
+    <div id="chips"></div>
+    <div id="toasts"></div>
+    <div id="hint">WASD — движение · мышь — прицел · ЛКМ — огонь · Пробел — рывок (если есть карта)</div>
+  </div>
+
+  <div id="menu">
+    <h1>ROUNDS 3D</h1>
+    <div class="sub2">арена · карты-модификаторы · до 8 игроков</div>
+    <div id="status">подключение…</div>
+    <label>Имя <input id="pname" maxlength="16" size="14"></label>
+    <label>Режим
+      <select id="mode">
+        <option value="ffa2">FFA · 2 игрока</option>
+        <option value="ffa4" selected>FFA · 4 игрока</option>
+        <option value="ffa6">FFA · 6 игроков</option>
+        <option value="ffa8">FFA · 8 игроков</option>
+        <option value="t2">1 на 1</option>
+        <option value="t4">2 на 2</option>
+        <option value="t8">4 на 4</option>
+      </select>
+    </label>
+    <label>Сложность ботов
+      <select id="bdiff">
+        <option value="0">лёгкие</option>
+        <option value="1" selected>средние</option>
+        <option value="2">сложные</option>
+      </select>
+    </label>
+    <label class="chk"><input type="checkbox" id="bfill" checked> боты заполняют свободные слоты</label>
+    <label class="chk"><input type="checkbox" id="bvote" checked> боты голосуют за длину матча</label>
+    <div id="votes">
+      <div class="vlabel">Длина матча:</div>
+      <button class="votebtn" id="vote0"></button>
+      <button class="votebtn" id="vote1"></button>
+      <button class="votebtn" id="vote2"></button>
+      <button class="votebtn" id="vote3"></button>
+    </div>
+    <ul id="plist"></ul>
+    <button id="startbtn" disabled>▶ В БОЙ</button>
+  </div>
+
+  <div id="cardpick" class="hidden overlay">
+    <h2>ВЫБОР КАРТЫ</h2>
+    <div id="cardopts"></div>
+  </div>
+
+  <div id="over" class="hidden overlay">
+    <h2>МАТЧ ОКОНЧЕН</h2>
+    <div id="overtext"></div>
+    <button id="restartbtn">↻ В лобби</button>
+  </div>
+
+  <button id="musbtn" title="Фоновая музыка">🎵</button>
+  <audio id="mus" loop preload="auto"></audio>
+</div>
+
+<script type="module">
+  import init from './rounds_client.js';
+  init().catch(err => {
+    document.getElementById('status').textContent = 'Ошибка загрузки: ' + err;
+  });
+</script>
+
+<script>
+  // ---------- фоновая музыка ----------
+  const tracks = { lobby: 'music/lobby.mp3', battle: 'music/battle.mp3' };
+  const mus = document.getElementById('mus');
+  const musbtn = document.getElementById('musbtn');
+  let cur = 'lobby', on = true, started = false;
+  function setTrack(t) {
+    cur = t;
+    if (!on || !started) return;
+    mus.src = tracks[t];
+    mus.volume = 0.45;
+    mus.play().catch(() => {});
+  }
+  window.addEventListener('phasechange', e => {
+    const ph = e.detail;
+    setTrack(ph === 'play' || ph === 'inter' || ph === 'pick' ? 'battle' : 'lobby');
+  });
+  musbtn.addEventListener('click', () => {
+    on = !on;
+    musbtn.textContent = on ? '🎵' : '🔇';
+    if (on) { mus.src = tracks[cur]; mus.play().catch(() => {}); } else { mus.pause(); }
+  });
+  document.addEventListener('click', function once() {
+    document.removeEventListener('click', once);
+    started = true;
+    mus.src = tracks[cur];
+    mus.volume = 0.45;
+    mus.play().catch(() => {});
+  });
+
+  // ---------- геймпад-шим ----------
+  window.__gp = null;
+  (function gpLoop() {
+    try {
+      const gps = navigator.getGamepads ? navigator.getGamepads() : [];
+      let g = null;
+      for (const x of gps) { if (x && x.connected) { g = x; break; } }
+      if (g) {
+        const dz = v => Math.abs(v) > 0.25 ? v : 0;
+        window.__gp = {
+          mx: dz(g.axes[0] || 0), mz: dz(g.axes[1] || 0),
+          rx: dz(g.axes[2] || 0), ry: dz(g.axes[3] || 0),
+          fire: (g.buttons[7] && g.buttons[7].pressed) || (g.buttons[0] && g.buttons[0].pressed),
+          dash: (g.buttons[1] && g.buttons[1].pressed) || (g.buttons[5] && g.buttons[5].pressed),
+        };
+      } else {
+        window.__gp = null;
+      }
+    } catch (e) { window.__gp = null; }
+    requestAnimationFrame(gpLoop);
+  })();
+</script>
+</body>
+</html>
