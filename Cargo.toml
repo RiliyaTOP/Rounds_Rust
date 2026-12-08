@@ -1,5 +1,5 @@
 [workspace]
-members = ["common", "server", "client"]
+members = ["common", "server", "client", "native"]
 resolver = "2"
 
 [profile.release]
