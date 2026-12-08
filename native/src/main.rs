@@ -843,7 +843,8 @@ impl App {
             self.last_mouse = (mx, my);
             let sens = 0.0025;
             self.yaw += dx * sens;
-            self.pitch = (self.pitch + dy * sens).clamp(-1.45, 1.45);
+            // ось Y инвертирована: вверх мыши — вверх взгляду
+            self.pitch = (self.pitch - dy * sens).clamp(-1.45, 1.45);
             if self.yaw > std::f32::consts::PI * 4.0 || self.yaw < -std::f32::consts::PI * 4.0 {
                 // не даём yaw улетать в бесконечность
                 self.yaw = self.yaw.rem_euclid(std::f32::consts::PI * 2.0);
@@ -1536,6 +1537,55 @@ impl App {
             }
         }
 
+        // --- превью выбранного стиля ---
+        {
+            let pvx = px + 30.0;
+            let pvy = py + ph - 210.0;
+            let pvw = 420.0;
+            let pvh = 120.0;
+            draw_rectangle(pvx, pvy, pvw, pvh, rgb(BG));
+            draw_rectangle_lines(pvx, pvy, pvw, pvh, 1.0, rgba(NEON2, 0.4));
+            self.text("Превью стиля:", pvx + 12.0, pvy + 24.0, 16, GRAY);
+
+            let color_item = &shop::COLORS[self.profile.color.min(shop::COLORS.len() - 1)];
+            let trail = shop::TRAILS.get(self.profile.trail.min(shop::TRAILS.len() - 1));
+
+            // фигурка игрока в выбранном цвете
+            let figx = pvx + pvw - 110.0;
+            let figy = pvy + pvh - 26.0;
+            // тень
+            draw_ellipse(figx, figy + 4.0, 26.0, 7.0, 0.0, rgba([0, 0, 0], 0.4));
+            // тело + голова
+            draw_rectangle(figx - 13.0, figy - 40.0, 26.0, 40.0, rgb(shade(color_item.rgb, 0.9)));
+            draw_rectangle(figx - 9.0, figy - 58.0, 18.0, 18.0, rgb(shade(color_item.rgb, 1.15)));
+            // «ствол»
+            draw_rectangle(figx + 10.0, figy - 30.0, 16.0, 5.0, rgb([60, 64, 80]));
+
+            // анимированный след позади фигурки
+            if let Some(t) = trail {
+                if t.size > 0.0 {
+                    for i in 0..10 {
+                        let ph = get_time() * 2.0 + i as f64 * 0.35;
+                        let fx = figx - 30.0 - i as f32 * 14.0;
+                        let fy = figy - 20.0 - (ph.sin() * 8.0) as f32;
+                        let a = 1.0 - i as f32 / 10.0;
+                        draw_circle(fx, fy, t.size * 60.0 * a + 1.5, rgba(t.rgb, a * 0.85));
+                    }
+                }
+            }
+
+            // подписи
+            let trail_name = trail.map_or("—", |t| t.name);
+            self.text(
+                &format!("Цвет: {}", color_item.name),
+                pvx + 12.0,
+                pvy + 58.0,
+                15,
+                rgb(color_item.rgb),
+            );
+            self.text(&format!("След: {}", trail_name), pvx + 12.0, pvy + 82.0, 15, GRAY);
+        }
+
         // подсказка
         self.text(
             "Монеты даются за победы: +8…16 за раунд, +30…70 за матч (больше — за сложных ботов).",
@@ -1584,7 +1634,21 @@ impl App {
             self.text(&s, lx + 10.0, ly, 16, col);
             ly += 22.0;
         }
-        ly += 10.0;
+        ly += 4.0;
+
+        // мой стиль (косметика из магазина)
+        {
+            let color_item = &shop::COLORS[self.profile.color.min(shop::COLORS.len() - 1)];
+            let trail_name = shop::TRAILS
+                .get(self.profile.trail.min(shop::TRAILS.len() - 1))
+                .map_or("—", |t| t.name);
+            draw_rectangle(lx, ly, 16.0, 16.0, rgb(color_item.rgb));
+            draw_rectangle_lines(lx, ly, 16.0, 16.0, 1.0, rgba(NEON2, 0.6));
+            let s = format!("Мой стиль: {} · след: {}", color_item.name, trail_name);
+            self.text(&s, lx + 24.0, ly + 13.0, 14, GRAY);
+            ly += 24.0;
+        }
+        ly += 6.0;
 
         // режим
         self.text("Режим:", lx, ly, 18, GRAY);
@@ -1641,6 +1705,22 @@ impl App {
             self.bot_vote,
         ) {
             self.send(ClientMsg::BotVote { on: !self.bot_vote });
+        }
+        // вид камеры: обзорный или от первого лица
+        if self.button(
+            if self.fps { "Вид: от 1-го лица" } else { "Вид: обзор" },
+            lx + 370.0,
+            ly,
+            210.0,
+            mh,
+            PANEL2,
+            self.fps,
+        ) {
+            self.fps = !self.fps;
+            if self.fps {
+                self.yaw = 0.0;
+                self.pitch = 0.0;
+            }
         }
         ly += mh + 20.0;
 
