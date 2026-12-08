@@ -19,6 +19,13 @@ pub use room::Room;
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_MSG: usize = 1 << 20;
 
+/// Захват мьютекса комнаты, устойчивый к отравлению: если один поток
+/// паникнул во время блокировки, остальные всё равно могут работать
+/// (иначе паника одного обработчика роняла бы всех клиентов).
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Поднимает сервер на указанном адресе и работает, пока слушатель жив.
 /// Возвращает забинченный адрес (полезно при порте 0).
 pub async fn run(addr: &str) -> std::io::Result<()> {
@@ -48,7 +55,7 @@ pub async fn serve(listener: TcpListener) -> std::io::Result<()> {
                 let now = tokio::time::Instant::now();
                 acc += last.elapsed().as_secs_f64();
                 last = now;
-                let mut r = room.lock().unwrap();
+                let mut r = lock(&room);
                 while acc >= TICK as f64 {
                     acc -= TICK as f64;
                     r.tick(TICK);
@@ -194,16 +201,16 @@ async fn ws_session(
     let msg: ClientMsg = serde_json::from_slice(&first).map_err(|e| e.to_string())?;
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     let id = match msg {
-        ClientMsg::Join { name } => room.lock().unwrap().add_client(name, tx),
+        ClientMsg::Join { name } => lock(&room).add_client(name, tx),
         _ => return Err("ожидался Join".into()),
     };
 
     // сказать клиенту его id и разослать лобби
-    let tx = room.lock().unwrap().clients.get(&id).and_then(|c| c.tx.clone()).unwrap();
+    let tx = lock(&room).clients.get(&id).and_then(|c| c.tx.clone()).unwrap();
     let joined = serde_json::to_string(&ServerMsg::Joined { id }).unwrap();
     let _ = tx.send(joined);
     {
-        let mut r = room.lock().unwrap();
+        let mut r = lock(&room);
         let s = r.lobby_json(id);
         let _ = tx.send(s);
         r.broadcast_lobby();
@@ -228,9 +235,9 @@ async fn ws_session(
                 match m {
                     Ok(Some(data)) => {
                         if let Ok(msg) = serde_json::from_slice::<ClientMsg>(&data) {
-                            let lobby_dirty = room.lock().unwrap().handle(id, msg);
+                            let lobby_dirty = lock(&room).handle(id, msg);
                             if lobby_dirty {
-                                room.lock().unwrap().broadcast_lobby();
+                                lock(&room).broadcast_lobby();
                             }
                         }
                     }
@@ -241,8 +248,8 @@ async fn ws_session(
         }
     };
 
-    room.lock().unwrap().remove_client(id);
-    room.lock().unwrap().broadcast_lobby();
+    lock(&room).remove_client(id);
+    lock(&room).broadcast_lobby();
     let _ = stream.shutdown().await;
     result
 }

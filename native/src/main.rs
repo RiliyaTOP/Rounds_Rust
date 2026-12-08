@@ -6,12 +6,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod net;
+mod shop;
 mod sfx;
 
 use macroquad::prelude::*;
 use rounds_common::*;
 
 use net::{Net, NetStatus};
+use shop::Profile;
 use sfx::Sfx;
 
 /// Шрифт с кириллицей (встраивается в бинарник).
@@ -58,6 +60,7 @@ fn window_conf() -> Conf {
 #[derive(PartialEq, Clone, Copy)]
 enum Screen {
     Menu,
+    Shop,
     Lobby,
     Game,
     Over,
@@ -67,6 +70,8 @@ enum Screen {
 struct RPlayer {
     x: f32,
     z: f32,
+    /// Высота над полом (прыжок).
+    y: f32,
     angle: f32,
     hp: f32,
     color: [u8; 3],
@@ -140,6 +145,19 @@ struct App {
     last_time: f64,
     send_acc: f32,
 
+    // магазин/профиль
+    profile: Profile,
+
+    // вид от первого лица
+    fps: bool,
+    yaw: f32,
+    pitch: f32,
+    last_mouse: (f32, f32),
+    /// Состояние захвата курсора (чтобы не дёргать каждый кадр).
+    grabbed: bool,
+    /// Аккумулятор частиц следа.
+    trail_acc: f32,
+
     // тестовый режим (ROUNDS_TEST=1): автоматическая последовательность
     test_mode: bool,
     test_t: f64,
@@ -177,6 +195,13 @@ impl App {
             toasts: Vec::new(),
             last_time: get_time(),
             send_acc: 0.0,
+            profile: Profile::load(),
+            fps: false,
+            yaw: 0.0,
+            pitch: 0.0,
+            last_mouse: (0.0, 0.0),
+            grabbed: false,
+            trail_acc: 0.0,
             test_mode: std::env::var("ROUNDS_TEST").is_ok(),
             test_t: get_time(),
             test_play_t: 0.0,
@@ -269,6 +294,7 @@ impl App {
         self.phase.clear();
         self.lobby_players.clear();
         self.id = 0;
+        self.fps = false;
         self.screen = Screen::Menu;
     }
 
@@ -302,7 +328,8 @@ impl App {
             self.send(ClientMsg::Start);
         }
         // шаг 4: после 8 c боя (или конца матча) — выйти в меню
-        if self.test_stage >= 3 && self.screen == Screen::Game
+        if self.test_stage >= 3
+            && (self.screen == Screen::Game || self.screen == Screen::Over)
             && (self.test_play_t > 8.0 || self.phase == "over")
         {
             self.test_stage = 5;
@@ -324,6 +351,8 @@ impl App {
                     self.id = id;
                     self.connecting = false;
                     self.status = "в лобби".into();
+                    // отправляем выбранный цвет из магазина (косметика)
+                    self.send(ClientMsg::SetColor { rgb: self.profile.color_rgb() });
                     if std::env::var("ROUNDS_DEBUG").is_ok() {
                         eprintln!("[debug] подключён, id={}", id);
                     }
@@ -380,6 +409,21 @@ impl App {
                 }
                 ServerMsg::Over { winner, win_team, scores, rounds } => {
                     self.sfx.match_end();
+                    // монеты за победу в матче
+                    let my_team = self
+                        .snaps
+                        .last()
+                        .and_then(|(_, s)| s.players.iter().find(|p| p.id == self.id))
+                        .map(|p| p.team);
+                    let won = match win_team {
+                        Some(t) => my_team == Some(t),
+                        None => winner == self.id,
+                    };
+                    if won {
+                        let n = shop::coins_match(self.bot_diff);
+                        self.profile.add_coins(n);
+                        self.toast(format!("+{} монет за матч!", n));
+                    }
                     let text = if let Some(t) = win_team {
                         let team_name = if t == 0 { "Синие победили!" } else { "Оранжевые победили!" };
                         format!(
@@ -472,6 +516,12 @@ impl App {
                 }
                 "roundwin" => {
                     self.sfx.round_win();
+                    // монеты за выигранный раунд (больше — за более сложных ботов)
+                    if ev.owner == self.id {
+                        let n = shop::coins_round(self.bot_diff);
+                        self.profile.add_coins(n);
+                        self.toast(format!("+{} монет!", n));
+                    }
                 }
                 _ => {}
             }
@@ -535,13 +585,46 @@ impl App {
         }
     }
 
+    /// Косметический след за игроком (купленный в магазине).
+    fn update_trail(&mut self, dt: f32) {
+        let item = match shop::TRAILS.get(self.profile.trail) {
+            Some(t) if t.size > 0.0 => t,
+            _ => return,
+        };
+        if self.screen != Screen::Game || self.phase != "play" {
+            return;
+        }
+        let me = match self.snaps.last().and_then(|(_, s)| s.players.iter().find(|p| p.id == self.id)) {
+            Some(p) => p,
+            None => return,
+        };
+        self.trail_acc += dt;
+        while self.trail_acc > 0.06 {
+            self.trail_acc -= 0.06;
+            let jx = (get_time() * 37.0) as i32;
+            let jz = (get_time() * 53.0) as i32;
+            self.particles.push(Particle {
+                x: me.x + ((jx % 10) as f32 - 5.0) * 0.04,
+                y: me.y + 0.25,
+                z: me.z + ((jz % 10) as f32 - 5.0) * 0.04,
+                vx: 0.0,
+                vy: 0.4,
+                vz: 0.0,
+                life: 0.5,
+                max: 0.5,
+                size: item.size,
+                color: item.rgb,
+            });
+        }
+    }
+
     // ---------- ввод ----------
 
     fn poll_input(&mut self, dt: f32) {
         if self.screen != Screen::Game || self.phase != "play" {
             return;
         }
-        let (mx, mz, fire, dash, ax, az) = if self.test_mode {
+        let (mx, mz, fire, dash, jump, ax, az) = if self.test_mode {
             // скриптованный ввод для автотеста: вперёд → вправо → назад, огонь очередями
             let t = self.test_play_t;
             let (mx, mz) = if t < 2.5 {
@@ -553,38 +636,74 @@ impl App {
             };
             let fire = (t * 1.5) % 1.0 < 0.35;
             let dash = t > 6.0 && t < 6.2;
-            (mx, mz, fire, dash, 0.0, -5.0)
+            (mx, mz, fire, dash, false, 0.0, -5.0)
         } else {
-            let mut mx = 0.0f32;
-            let mut mz = 0.0f32;
-            if is_key_down(KeyCode::D) || is_key_down(KeyCode::Right) {
-                mx += 1.0;
-            }
-            if is_key_down(KeyCode::A) || is_key_down(KeyCode::Left) {
-                mx -= 1.0;
-            }
-            if is_key_down(KeyCode::S) || is_key_down(KeyCode::Down) {
-                mz += 1.0;
-            }
-            if is_key_down(KeyCode::W) || is_key_down(KeyCode::Up) {
-                mz -= 1.0;
-            }
+            // движение: в FPS-режиме — относительно взгляда
+            let (mx, mz) = if self.fps {
+                let mut fw = 0.0f32; // вперёд (W) минус назад (S)
+                if is_key_down(KeyCode::W) || is_key_down(KeyCode::Up) {
+                    fw += 1.0;
+                }
+                if is_key_down(KeyCode::S) || is_key_down(KeyCode::Down) {
+                    fw -= 1.0;
+                }
+                let mut sd = 0.0f32; // вправо (D) минус влево (A)
+                if is_key_down(KeyCode::D) || is_key_down(KeyCode::Right) {
+                    sd += 1.0;
+                }
+                if is_key_down(KeyCode::A) || is_key_down(KeyCode::Left) {
+                    sd -= 1.0;
+                }
+                let (cy, sy) = (self.yaw.cos(), self.yaw.sin());
+                // вперёд = (cos yaw, sin yaw), вправо = (-sin yaw, cos yaw)
+                (fw * cy - sd * sy, fw * sy + sd * cy)
+            } else {
+                let mut mx = 0.0f32;
+                let mut mz = 0.0f32;
+                if is_key_down(KeyCode::D) || is_key_down(KeyCode::Right) {
+                    mx += 1.0;
+                }
+                if is_key_down(KeyCode::A) || is_key_down(KeyCode::Left) {
+                    mx -= 1.0;
+                }
+                if is_key_down(KeyCode::S) || is_key_down(KeyCode::Down) {
+                    mz += 1.0;
+                }
+                if is_key_down(KeyCode::W) || is_key_down(KeyCode::Up) {
+                    mz -= 1.0;
+                }
+                (mx, mz)
+            };
             let fire = is_mouse_button_down(MouseButton::Left);
-            let dash = is_key_down(KeyCode::Space);
+            let dash = is_key_down(KeyCode::LeftShift);
+            let jump = is_key_down(KeyCode::Space);
 
-            // прицел: мышь → точка на плоскости прицеливания
+            // прицел
             let me = self
                 .snaps
                 .last()
                 .and_then(|(_, s)| s.players.iter().find(|p| p.id == self.id));
             let (px, pz) = me.map_or((0.0, 0.0), |p| (p.x, p.z));
-            let cam = self.cam();
-            let (mxp, myp) = mouse_position();
-            let (ax, az) = match cam.unproject_ground(mxp, myp, AIM_Y) {
-                Some(p) => (p[0], p[2]),
-                None => (px, pz - 5.0),
+            let (ax, az) = if self.fps {
+                // в FPS: центр экрана → луч в плоскость прицеливания;
+                // если луч уходит вверх — точка на расстоянии вперёд
+                let cam = self.fps_cam(me.map(|p| (p.x, p.y, p.z)).unwrap_or((px, 0.0, pz)));
+                match cam.unproject_ground(screen_width() / 2.0, screen_height() / 2.0, AIM_Y) {
+                    Some(p) => (p[0], p[2]),
+                    None => {
+                        let (cy, sy, cp) = (self.yaw.cos(), self.yaw.sin(), self.pitch.cos());
+                        (px + cy * cp * 12.0, pz + sy * cp * 12.0)
+                    }
+                }
+            } else {
+                let cam = self.cam();
+                let (mxp, myp) = mouse_position();
+                match cam.unproject_ground(mxp, myp, AIM_Y) {
+                    Some(p) => (p[0], p[2]),
+                    None => (px, pz - 5.0),
+                }
             };
-            (mx, mz, fire, dash, ax, az)
+            (mx, mz, fire, dash, jump, ax, az)
         };
 
         self.send_acc += dt;
@@ -592,7 +711,7 @@ impl App {
         while self.send_acc >= 1.0 / 30.0 && guard < 4 {
             self.send_acc -= 1.0 / 30.0;
             guard += 1;
-            self.send(ClientMsg::Input { mx, mz, ax, az, fire, dash });
+            self.send(ClientMsg::Input { mx, mz, ax, az, fire, dash, jump });
         }
     }
 
@@ -604,6 +723,18 @@ impl App {
             screen_width() as u32,
             screen_height() as u32,
         )
+    }
+
+    /// Камера от первого лица: глаза игрока + направление взгляда (yaw/pitch).
+    fn fps_cam(&self, me: (f32, f32, f32)) -> Cam {
+        let (px, py, pz) = me;
+        let pos = [px, py + EYE_H, pz];
+        let cy = self.yaw.cos();
+        let sy = self.yaw.sin();
+        let cp = self.pitch.cos();
+        let sp = self.pitch.sin();
+        let target = [pos[0] + cy * cp, pos[1] + sp, pos[2] + sy * cp];
+        Cam::new(pos, target, 80.0, screen_width() as u32, screen_height() as u32)
     }
 
     // ---------- интерполяция ----------
@@ -625,17 +756,19 @@ impl App {
             .players
             .iter()
             .map(|p| {
-                let (x, z, angle) = match s0.players.iter().find(|q| q.id == p.id) {
+                let (x, z, y, angle) = match s0.players.iter().find(|q| q.id == p.id) {
                     Some(q) => (
                         lerp(q.x, p.x, alpha as f32),
                         lerp(q.z, p.z, alpha as f32),
+                        lerp(q.y, p.y, alpha as f32),
                         lerp_angle(q.angle, p.angle, alpha as f32),
                     ),
-                    None => (p.x, p.z, p.angle),
+                    None => (p.x, p.z, p.y, p.angle),
                 };
                 RPlayer {
                     x,
                     z,
+                    y,
                     angle,
                     hp: p.hp,
                     color: p.color,
@@ -680,10 +813,41 @@ impl App {
             }
         }
 
+        // переключение вида от первого лица (V)
+        if self.screen == Screen::Game && is_key_pressed(KeyCode::V) {
+            self.fps = !self.fps;
+            if self.fps {
+                // стартуем с направлением игрока
+                self.yaw = self
+                    .snaps
+                    .last()
+                    .and_then(|(_, s)| s.players.iter().find(|p| p.id == self.id))
+                    .map_or(0.0, |p| p.angle);
+                self.pitch = 0.0;
+                self.last_mouse = mouse_position();
+            }
+        }
+
         // ESC → в меню
         if is_key_pressed(KeyCode::Escape) && self.screen != Screen::Menu {
             self.to_menu();
             return;
+        }
+
+        // обзор мышью в FPS (при захваченном курсоре macroquad копит
+        // относительные перемещения — берём дельту каждый кадр)
+        if self.fps && self.grabbed {
+            let (mx, my) = mouse_position();
+            let dx = mx - self.last_mouse.0;
+            let dy = my - self.last_mouse.1;
+            self.last_mouse = (mx, my);
+            let sens = 0.0025;
+            self.yaw += dx * sens;
+            self.pitch = (self.pitch + dy * sens).clamp(-1.45, 1.45);
+            if self.yaw > std::f32::consts::PI * 4.0 || self.yaw < -std::f32::consts::PI * 4.0 {
+                // не даём yaw улетать в бесконечность
+                self.yaw = self.yaw.rem_euclid(std::f32::consts::PI * 2.0);
+            }
         }
 
         // ввод текста в меню
@@ -716,6 +880,7 @@ impl App {
 
         // ввод в бою
         self.poll_input(dt);
+        self.update_trail(dt);
         self.update_particles(dt);
         self.shake *= (-6.0 * dt).exp();
         if self.shake < 0.01 {
@@ -762,12 +927,23 @@ impl App {
         let sh = screen_height();
         clear_background(rgb(BG));
 
-        // курсор: скрыть в бою
+        // захват курсора: только в FPS-режиме в бою
+        let want_grab = self.fps && self.screen == Screen::Game;
+        if want_grab != self.grabbed {
+            set_cursor_grab(want_grab);
+            self.grabbed = want_grab;
+            if want_grab {
+                self.last_mouse = mouse_position();
+            }
+        }
+
+        // курсор: скрыть в бою (кроме FPS, где его и так нет)
         let in_game = self.screen == Screen::Game;
         show_mouse(!in_game);
 
         match self.screen {
             Screen::Menu => self.draw_menu(sw, sh),
+            Screen::Shop => self.draw_shop(sw, sh),
             Screen::Lobby => self.draw_lobby(sw, sh),
             Screen::Game => {
                 self.draw_scene(sw, sh);
@@ -786,7 +962,7 @@ impl App {
 
     // ---------- 3D-сцена ----------
 
-    fn draw_scene(&mut self, _sw: f32, _sh: f32) {
+    fn draw_scene(&mut self, sw: f32, sh: f32) {
         let (rps, rbs) = self.interp(get_time() - INTERP_DELAY);
 
         let sx = if self.shake > 0.0 {
@@ -800,11 +976,26 @@ impl App {
             0.0
         };
 
+        // камера: обзорная или от первого лица
+        let (cam_pos, cam_target) = if self.fps {
+            let me = rps.iter().find(|p| p.me);
+            let (px, py, pz) = me.map_or((0.0, 0.0, 8.0), |p| (p.x, p.y, p.z));
+            let cy = self.yaw.cos();
+            let syw = self.yaw.sin();
+            let cp = self.pitch.cos();
+            let sp = self.pitch.sin();
+            let pos = vec3(px + sx, py + EYE_H + sy, pz);
+            let tgt = vec3(pos.x + cy * cp, pos.y + sp, pos.z + syw * cp);
+            (pos, tgt)
+        } else {
+            (vec3(0.0 + sx, 16.0 + sy, 20.5), vec3(0.0, 0.0, -0.5))
+        };
+
         set_camera(&Camera3D {
-            position: vec3(0.0 + sx, 16.0 + sy, 20.5),
-            target: vec3(0.0, 0.0, -0.5),
+            position: cam_pos,
+            target: cam_target,
             up: vec3(0.0, 1.0, 0.0),
-            fovy: 56.0_f32.to_radians(),
+            fovy: if self.fps { 80.0_f32 } else { 56.0_f32 }.to_radians(),
             ..Default::default()
         });
 
@@ -853,22 +1044,27 @@ impl App {
             if p.dead {
                 continue;
             }
+            // в FPS-режиме своё тело не рисуем (камера внутри)
+            if self.fps && p.me {
+                continue;
+            }
             let col = if p.flash { [255, 255, 255] } else { p.color };
+            let py = p.y;
             // тело
-            draw_cube(vec3(p.x, 0.675, p.z), vec3(0.84, 1.35, 0.84), None, rgb(shade(col, 0.9)));
+            draw_cube(vec3(p.x, 0.675 + py, p.z), vec3(0.84, 1.35, 0.84), None, rgb(shade(col, 0.9)));
             // голова
-            draw_cube(vec3(p.x, 1.6, p.z), vec3(0.52, 0.5, 0.52), None, rgb(shade(col, 1.15)));
+            draw_cube(vec3(p.x, 1.6 + py, p.z), vec3(0.52, 0.5, 0.52), None, rgb(shade(col, 1.15)));
             // ствол (смещён в сторону прицела)
             let ca = p.angle.cos();
             let sa = p.angle.sin();
             let gx = p.x + ca * 0.75;
             let gz = p.z + sa * 0.75;
-            draw_cube(vec3(gx, 1.0, gz), vec3(0.22, 0.18, 0.22), None, rgb([30, 32, 40]));
+            draw_cube(vec3(gx, 1.0 + py, gz), vec3(0.22, 0.18, 0.22), None, rgb([30, 32, 40]));
             // направление (тонкая линия-ствол)
-            draw_line_3d(vec3(p.x, 1.0, p.z), vec3(p.x + ca * 1.1, 1.0, p.z + sa * 1.1), rgb([60, 64, 80]));
+            draw_line_3d(vec3(p.x, 1.0 + py, p.z), vec3(p.x + ca * 1.1, 1.0 + py, p.z + sa * 1.1), rgb([60, 64, 80]));
             // щит
             if p.shield > 0 {
-                draw_sphere(vec3(p.x, 0.9, p.z), 1.05, None, rgba([120, 220, 255], 0.22));
+                draw_sphere(vec3(p.x, 0.9 + py, p.z), 1.05, None, rgba([120, 220, 255], 0.22));
             }
         }
 
@@ -896,13 +1092,18 @@ impl App {
 
         // ---- подписи над игроками (2D поверх) ----
         set_default_camera();
-        let cam = self.cam();
+        let cam = if self.fps {
+            let me = rps.iter().find(|p| p.me);
+            self.fps_cam(me.map_or((0.0, 0.0, 8.0), |p| (p.x, p.y, p.z)))
+        } else {
+            self.cam()
+        };
         let mut labels: Vec<(f32, &RPlayer, f32, f32)> = Vec::new();
         for p in &rps {
-            if p.dead {
+            if p.dead || (self.fps && p.me) {
                 continue;
             }
-            if let Some((px, py, z)) = cam.project([p.x, 2.35, p.z]) {
+            if let Some((px, py, z)) = cam.project([p.x, 2.35 + p.y, p.z]) {
                 labels.push((z, p, px, py));
             }
         }
@@ -936,15 +1137,33 @@ impl App {
             self.text(&name, px - td.width / 2.0, py - 18.0, 13, ncol);
         }
 
-        // прицел
+        // прицел: у мыши (обзор) или по центру экрана (FPS)
         if self.screen == Screen::Game && self.phase == "play" {
-            let (mx, my) = mouse_position();
+            let (cx, cy) = if self.fps {
+                (sw / 2.0, sh / 2.0)
+            } else {
+                mouse_position()
+            };
             let c = rgba([255, 255, 255], 0.9);
-            draw_line(mx - 9.0, my, mx - 3.0, my, 1.5, c);
-            draw_line(mx + 3.0, my, mx + 9.0, my, 1.5, c);
-            draw_line(mx, my - 9.0, mx, my - 3.0, 1.5, c);
-            draw_line(mx, my + 3.0, mx, my + 9.0, 1.5, c);
-            draw_circle(mx, my, 1.5, c);
+            draw_line(cx - 9.0, cy, cx - 3.0, cy, 1.5, c);
+            draw_line(cx + 3.0, cy, cx + 9.0, cy, 1.5, c);
+            draw_line(cx, cy - 9.0, cx, cy - 3.0, 1.5, c);
+            draw_line(cx, cy + 3.0, cx, cy + 9.0, 1.5, c);
+            draw_circle(cx, cy, 1.5, c);
+
+            // оружие от первого лица (2D-оверлей)
+            if self.fps {
+                let bob = (get_time() * 2.2).sin() * 4.0;
+                let gx = sw * 0.60;
+                let gy = sh * 0.66 + bob as f32;
+                // ствол
+                draw_rectangle(gx, gy, sw * 0.16, 30.0, rgb([35, 38, 50]));
+                draw_rectangle(gx, gy, sw * 0.16, 5.0, rgb([90, 200, 250]));
+                // рукоять
+                draw_rectangle(gx + sw * 0.055, gy + 26.0, 40.0, sh * 0.12, rgb([28, 30, 40]));
+                // «рука»
+                draw_rectangle(gx + sw * 0.05, gy + 34.0, 52.0, sh * 0.14, rgb([52, 58, 76]));
+            }
         }
     }
 
@@ -1145,11 +1364,19 @@ impl App {
         if self.button("Подключиться (онлайн)", sw / 2.0 - bw / 2.0, by + 64.0, bw, bh, PANEL, false) {
             self.start_game(false);
         }
+        if self.button("Магазин", sw / 2.0 - bw / 2.0, by + 128.0, bw, bh, PANEL, false) {
+            self.screen = Screen::Shop;
+        }
+
+        // баланс монет
+        let coins = format!("🪙 {}", self.profile.coins);
+        let td = self.measure(&coins, 20);
+        self.text(&coins, sw - td.width - 20.0, 16.0, 20, rgb([255, 213, 79]));
 
         // статус
         if !self.status.is_empty() {
             let td = self.measure(&self.status, 16);
-            self.text(&self.status, sw / 2.0 - td.width / 2.0, by + 140.0, 16, rgb(ACCENT));
+            self.text(&self.status, sw / 2.0 - td.width / 2.0, by + 196.0, 16, rgb(ACCENT));
         }
         if self.connecting {
             let td = self.measure("Подключение...", 18);
@@ -1171,6 +1398,157 @@ impl App {
             value.to_string()
         };
         self.text(&shown, x + 12.0, y + h / 2.0 + 6.0, 18, WHITE);
+    }
+
+    // ---------- магазин ----------
+
+    fn draw_shop(&mut self, sw: f32, sh: f32) {
+        // панель
+        let pw = 860.0;
+        let ph = 620.0;
+        let px = sw / 2.0 - pw / 2.0;
+        let py = sh / 2.0 - ph / 2.0;
+        draw_rectangle(px, py, pw, ph, rgb(PANEL));
+        draw_rectangle_lines(px, py, pw, ph, 2.0, rgba(NEON2, 0.6));
+
+        let title = "МАГАЗИН";
+        let td = self.measure(title, 32);
+        self.text(title, sw / 2.0 - td.width / 2.0, py + 18.0, 32, rgb(NEON2));
+
+        // баланс
+        let coins = format!("🪙 {} монет", self.profile.coins);
+        let td = self.measure(&coins, 20);
+        self.text(&coins, sw / 2.0 - td.width / 2.0, py + 58.0, 20, rgb([255, 213, 79]));
+
+        let mut lx = px + 30.0;
+        let mut ly = py + 96.0;
+
+        // --- цвета ---
+        self.text("Цвета (косметика):", lx, ly, 18, GRAY);
+        ly += 28.0;
+        let cell = 92.0;
+        let mut cx = lx;
+        for (i, item) in shop::COLORS.iter().enumerate() {
+            let owned = self.profile.owns_color(i);
+            let selected = self.profile.color == i;
+            let afford = self.profile.coins >= item.price;
+            // плитка цвета
+            let base = if owned { item.rgb } else { shade(item.rgb, 0.35) };
+            draw_rectangle(cx, ly, cell - 20.0, 46.0, rgb(base));
+            draw_rectangle_lines(
+                cx,
+                ly,
+                cell - 20.0,
+                46.0,
+                if selected { 2.5 } else { 1.0 },
+                if selected { rgb([255, 255, 255]) } else { rgba(NEON2, 0.4) },
+            );
+            // подпись: цена или отметка
+            let label = if owned {
+                if selected { "✓".to_string() } else { String::new() }
+            } else {
+                format!("🪙{}", item.price)
+            };
+            let lcol = if owned {
+                rgb([10, 12, 22])
+            } else if afford {
+                WHITE
+            } else {
+                rgb([255, 95, 95])
+            };
+            let ltd = self.measure(&label, 12);
+            self.text(&label, cx + (cell - 20.0 - ltd.width) / 2.0, ly + 30.0, 12, lcol);
+
+            if is_mouse_button_pressed(MouseButton::Left) {
+                let (mx, my) = mouse_position();
+                if mx >= cx && mx <= cx + cell - 20.0 && my >= ly && my <= ly + 46.0 {
+                    if owned {
+                        // выбрать
+                        self.profile.color = i;
+                        self.profile.save();
+                        self.send(ClientMsg::SetColor { rgb: item.rgb });
+                    } else if afford {
+                        // купить
+                        self.profile.coins -= item.price;
+                        self.profile.owned_colors.push(i);
+                        self.profile.color = i;
+                        self.profile.save();
+                        self.send(ClientMsg::SetColor { rgb: item.rgb });
+                        self.toast(format!("Куплено: {}!", item.name));
+                        self.sfx.pick();
+                    } else {
+                        self.toast("Не хватает монет".to_string());
+                    }
+                }
+            }
+            cx += cell;
+            if cx + cell > px + pw - 20.0 {
+                cx = lx;
+                ly += 54.0;
+            }
+        }
+        ly += 62.0;
+
+        // --- следы ---
+        self.text("Следы:", lx, ly, 18, GRAY);
+        ly += 28.0;
+        for (i, item) in shop::TRAILS.iter().enumerate() {
+            let owned = self.profile.owns_trail(i);
+            let selected = self.profile.trail == i;
+            let afford = self.profile.coins >= item.price;
+            let bw = 190.0;
+            let bh = 40.0;
+            let label = if selected {
+                format!("{} ✓", item.name)
+            } else if owned {
+                item.name.to_string()
+            } else {
+                format!("{} 🪙{}", item.name, item.price)
+            };
+            let base = if selected {
+                PANEL2
+            } else {
+                PANEL
+            };
+            if self.button(&label, lx, ly, bw, bh, base, selected) {
+                if owned {
+                    self.profile.trail = i;
+                    self.profile.save();
+                } else if afford {
+                    self.profile.coins -= item.price;
+                    self.profile.owned_trails.push(i);
+                    self.profile.trail = i;
+                    self.profile.save();
+                    self.toast(format!("Куплено: {}!", item.name));
+                    self.sfx.pick();
+                } else {
+                    self.toast("Не хватает монет".to_string());
+                }
+            }
+            // превью цвета следа
+            if item.size > 0.0 {
+                draw_circle(lx + bw + 16.0, ly + bh / 2.0, 6.0, rgb(item.rgb));
+            }
+            lx += bw + 44.0;
+            if lx + bw > px + pw - 20.0 {
+                lx = px + 30.0;
+                ly += bh + 8.0;
+            }
+        }
+
+        // подсказка
+        self.text(
+            "Монеты даются за победы: +8…16 за раунд, +30…70 за матч (больше — за сложных ботов).",
+            px + 30.0,
+            py + ph - 66.0,
+            14,
+            GRAY,
+        );
+
+        // кнопка «Назад»
+        if self.button("← Назад (Esc)", px + 30.0, py + ph - 40.0, 180.0, 32.0, PANEL2, false) {
+            self.screen = Screen::Menu;
+        }
     }
 
     // ---------- лобби ----------

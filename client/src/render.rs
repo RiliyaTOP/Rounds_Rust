@@ -32,6 +32,8 @@ pub struct RP {
     pub id: u32,
     pub x: f32,
     pub z: f32,
+    /// Высота над полом (прыжок).
+    pub y: f32,
     pub angle: f32,
     pub hp: f32,
     pub color: [u8; 3],
@@ -307,24 +309,24 @@ impl Renderer {
                 col = [255, 255, 255];
             }
             // тело
-            self.box3(&cam, p.x, p.z, 0.42, 0.42, 0.0, 1.35, shade(col, 0.9), false);
+            self.box3(&cam, p.x, p.z, 0.42, 0.42, p.y, 1.35, shade(col, 0.9), false);
             // голова
-            self.box3(&cam, p.x, p.z, 0.26, 0.26, 1.35, 0.5, shade(col, 1.15), true);
+            self.box3(&cam, p.x, p.z, 0.26, 0.26, 1.35 + p.y, 0.5, shade(col, 1.15), true);
             // ствол
             let ca = p.angle.cos();
             let sa = p.angle.sin();
             let gx = p.x + ca * 0.75;
             let gz = p.z + sa * 0.75;
-            self.box3(&cam, gx, gz, 0.09, 0.09, 0.92, 0.18, [30, 32, 40], false);
+            self.box3(&cam, gx, gz, 0.09, 0.09, 0.92 + p.y, 0.18, [30, 32, 40], false);
             // щит — полупрозрачное кольцо (рисуем кругом у ног)
             if p.shield > 0 {
-                if let Some((sx, sy, z)) = cam.project([p.x, 0.05, p.z]) {
+                if let Some((sx, sy, z)) = cam.project([p.x, 0.05 + p.y, p.z]) {
                     let k = 1.0 / z;
                     self.circle(sx, sy, 55.0 * k * 30.0 * 0.02 + 26.0 * k, z - 0.02, [120, 220, 255], 0.25);
                 }
             }
             // подпись
-            if let Some((sx, sy, z)) = cam.project([p.x, 2.35, p.z]) {
+            if let Some((sx, sy, z)) = cam.project([p.x, 2.35 + p.y, p.z]) {
                 self.labels.push(Label {
                     sx,
                     sy,

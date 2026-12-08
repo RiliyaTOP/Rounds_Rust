@@ -12,6 +12,7 @@ pub struct Inp {
     pub az: f32,
     pub fire: bool,
     pub dash: bool,
+    pub jump: bool,
 }
 
 pub struct ClientIn {
@@ -22,6 +23,8 @@ pub struct ClientIn {
     pub bot: bool,
     pub vote: i8,
     pub input: Inp,
+    /// Выбранный игроком цвет (косметика); None — цвет палитры/команды.
+    pub color: Option<[u8; 3]>,
     /// Предложенные карты (фаза выбора) и флаг выбора.
     pub offers: Vec<CardId>,
     pub picked: bool,
@@ -35,6 +38,9 @@ pub struct Ps {
     pub color: [u8; 3],
     pub x: f32,
     pub z: f32,
+    /// Высота над полом и вертикальная скорость (прыжок).
+    pub y: f32,
+    pub vy: f32,
     pub angle: f32,
     pub hp: f32,
     pub dead: bool,
@@ -168,7 +174,7 @@ impl Room {
         let name = if name.is_empty() { format!("Игрок{}", id) } else { name };
         self.clients.insert(
             id,
-            ClientIn { id, name, tx: Some(tx), bot: false, vote: -1, input: Inp::default(), offers: vec![], picked: false },
+            ClientIn { id, name, tx: Some(tx), bot: false, vote: -1, input: Inp::default(), color: None, offers: vec![], picked: false },
         );
         self.order.push(id);
         self.refill();
@@ -204,7 +210,7 @@ impl Room {
         let vote = if self.bot_vote { self.rng.idx(4) as i8 } else { -1 };
         self.clients.insert(
             id,
-            ClientIn { id, name, tx: None, bot: true, vote, input: Inp::default(), offers: vec![], picked: false },
+            ClientIn { id, name, tx: None, bot: true, vote, input: Inp::default(), color: None, offers: vec![], picked: false },
         );
         self.order.push(id);
     }
@@ -371,9 +377,13 @@ impl Room {
         for (slot, cid) in self.order.iter().enumerate() {
             let c = &self.clients[cid];
             let team = if self.team_mode() { (slot % 2) as u8 } else { 0 };
+            // Кастомный цвет (магазин) — только в FFA; в командных режимах
+            // сохраняется цвет команды, чтобы стороны не путались.
             let color = if self.team_mode() {
                 let (r, g, b) = TEAM_COLORS[team as usize];
                 [r, g, b]
+            } else if let Some(cc) = c.color {
+                cc
             } else {
                 let (r, g, b) = PALETTE[slot % 8];
                 [r, g, b]
@@ -388,6 +398,8 @@ impl Room {
                     color,
                     x: 0.0,
                     z: 0.0,
+                    y: 0.0,
+                    vy: 0.0,
                     angle: 0.0,
                     hp: HP_MAX,
                     dead: false,
@@ -546,6 +558,8 @@ impl Room {
             if let Some(p) = self.ps.get_mut(&id) {
                 p.x = x;
                 p.z = z;
+                p.y = 0.0;
+                p.vy = 0.0;
                 p.hp = HP_MAX;
                 p.dead = false;
                 p.shield = stack(&p.cards, CardId::Shield).min(3) as u8;
@@ -678,6 +692,19 @@ impl Room {
             let (cx, cz) = collide(p.x + dx * sp * dt, p.z + dz * sp * dt);
             p.x = cx;
             p.z = cz;
+
+            // прыжок: только с земли; затем гравитация и приземление
+            if p.inp.jump && p.y <= 0.0 && p.vy <= 0.0 {
+                p.vy = JUMP_SPEED;
+            }
+            if p.y > 0.0 || p.vy > 0.0 {
+                p.vy -= GRAVITY * dt;
+                p.y += p.vy * dt;
+                if p.y <= 0.0 {
+                    p.y = 0.0;
+                    p.vy = 0.0;
+                }
+            }
 
             // прицел
             let adx = p.inp.ax - p.x;
@@ -828,10 +855,10 @@ impl Room {
                 dead.push(bi);
                 continue;
             }
-            // попадание в игрока?
+            // попадание в игрока? (выше DODGE_Y пуля пролетает мимо — прыжок-уклонение)
             let (bx, bz, owner) = (self.bullets[bi].x, self.bullets[bi].z, self.bullets[bi].owner);
             for (pid, p) in self.ps.iter() {
-                if p.dead || *pid == owner {
+                if p.dead || p.y > DODGE_Y || *pid == owner {
                     continue;
                 }
                 if dist2d(bx, bz, p.x, p.z) < self.bullets[bi].r + PLAYER_R {
@@ -840,12 +867,20 @@ impl Room {
                 }
             }
         }
-        //hits обрабатываем в обратном порядке — apply_hit удаляет пули
-        for (bi, x, z) in hits.into_iter().rev() {
-            self.apply_hit(bi, x, z);
-        }
-        for bi in dead.into_iter().rev() {
-            self.bullets.remove(bi);
+        // Попадания и истёкшие пули удаляем ВМЕСТЕ в порядке убывания
+        // индекса: иначе удаление с меньшим индексом сдвигает остальные,
+        // и сохранённые ранее индексы становятся невалидными (паника).
+        let mut removals: Vec<(usize, Option<(f32, f32)>)> =
+            hits.into_iter().map(|(bi, x, z)| (bi, Some((x, z)))).collect();
+        removals.extend(dead.into_iter().map(|bi| (bi, None)));
+        removals.sort_unstable_by_key(|&(bi, _)| bi);
+        for (bi, hit) in removals.into_iter().rev() {
+            match hit {
+                Some((x, z)) => self.apply_hit(bi, x, z),
+                None => {
+                    self.bullets.remove(bi);
+                }
+            }
         }
     }
 
@@ -864,7 +899,7 @@ impl Room {
             let victims: Vec<(u32, f32)> = self
                 .ps
                 .iter()
-                .filter(|(_, p)| !p.dead)
+                .filter(|(_, p)| !p.dead && p.y <= DODGE_Y)
                 .map(|(id, p)| (*id, dist2d(hx, hz, p.x, p.z)))
                 .collect();
             for (vid, d) in victims {
@@ -879,7 +914,7 @@ impl Room {
         // обычное попадание: цель — ближайший живой игрок рядом с точкой удара
         let mut target: Option<u32> = None;
         for (pid, p) in self.ps.iter() {
-            if p.dead || *pid == owner {
+            if p.dead || p.y > DODGE_Y || *pid == owner {
                 continue;
             }
             if dist2d(hx, hz, p.x, p.z) < PLAYER_R + 0.35 {
@@ -1061,6 +1096,8 @@ impl Room {
             az: aim_z,
             fire: tdist < 26.0 && los_clear(me_x, me_z, aim_x, aim_z),
             dash: false,
+            // боты изредка прыгают — для живости, но редко (иначе сложно попадать)
+            jump: self.rng.f() < 0.002,
         };
 
 
@@ -1123,6 +1160,7 @@ impl Room {
                 color: p.color,
                 x: p.x,
                 z: p.z,
+                y: p.y,
                 angle: p.angle,
                 hp: p.hp,
                 dead: p.dead,
@@ -1212,9 +1250,17 @@ impl Room {
                 self.start(id);
                 lobby_dirty = self.phase == Phase::Lobby;
             }
-            ClientMsg::Input { mx, mz, ax, az, fire, dash } => {
+            ClientMsg::Input { mx, mz, ax, az, fire, dash, jump } => {
                 if let Some(c) = self.clients.get_mut(&id) {
-                    c.input = Inp { mx, mz, ax, az, fire, dash };
+                    c.input = Inp { mx, mz, ax, az, fire, dash, jump };
+                }
+            }
+            ClientMsg::SetColor { rgb } => {
+                // Косметика: меняем цвет в лобби (в бою — только до спавна раунда).
+                if self.phase == Phase::Lobby {
+                    if let Some(c) = self.clients.get_mut(&id) {
+                        c.color = Some(rgb);
+                    }
                 }
             }
             ClientMsg::Card { pick } => {

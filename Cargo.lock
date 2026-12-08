@@ -616,6 +616,7 @@ dependencies = [
  "macroquad",
  "rounds_common",
  "rounds_server",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-tungstenite",

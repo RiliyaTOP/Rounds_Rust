@@ -34,6 +34,7 @@ struct App {
     ks: bool,
     kd: bool,
     dash_key: bool,
+    jump_key: bool,
     fire: bool,
     mouse_x: f32,
     mouse_y: f32,
@@ -108,6 +109,7 @@ pub fn start_app() {
         ks: false,
         kd: false,
         dash_key: false,
+        jump_key: false,
         fire: false,
         mouse_x: W as f32 / 2.0,
         mouse_y: H as f32 / 2.0,
@@ -179,7 +181,8 @@ pub fn start_app() {
                 "a" | "ф" | "arrowleft" => a.ka = down,
                 "s" | "ы" | "arrowdown" => a.ks = down,
                 "d" | "в" | "arrowright" => a.kd = down,
-                " " => a.dash_key = down,
+                " " => a.jump_key = down,
+                "shift" => a.dash_key = down,
                 _ => {}
             }
             if matches!(k.as_str(), " " | "arrowup" | "arrowdown" | "arrowleft" | "arrowright") {
@@ -743,7 +746,7 @@ impl App {
         self.send_acc += dt as f64;
         while self.send_acc >= 1.0 / 30.0 {
             self.send_acc -= 1.0 / 30.0;
-            self.send(ClientMsg::Input { mx, mz, ax, az, fire, dash });
+            self.send(ClientMsg::Input { mx, mz, ax, az, fire, dash, jump: self.jump_key });
         }
     }
 
@@ -763,18 +766,20 @@ impl App {
 
         let mut rps = Vec::with_capacity(s1.players.len());
         for p in &s1.players {
-            let (x, z, angle) = match s0.players.iter().find(|q| q.id == p.id) {
+            let (x, z, y, angle) = match s0.players.iter().find(|q| q.id == p.id) {
                 Some(q) => (
                     lerp(q.x, p.x, alpha as f32),
                     lerp(q.z, p.z, alpha as f32),
+                    lerp(q.y, p.y, alpha as f32),
                     lerp_angle(q.angle, p.angle, alpha as f32),
                 ),
-                None => (p.x, p.z, p.angle),
+                None => (p.x, p.z, p.y, p.angle),
             };
             rps.push(RP {
                 id: p.id,
                 x,
                 z,
+                y,
                 angle,
                 hp: p.hp,
                 color: p.color,
