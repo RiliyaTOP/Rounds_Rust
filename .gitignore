@@ -1,0 +1,9 @@
+# Артефакты сборки
+/target
+
+# Генерируемые wasm-bindgen файлы (восстанавливаются build.sh)
+www/rounds_client.js
+www/rounds_client_bg.wasm
+www/*.d.ts
+# Генерируемый бинарник сервера
+/server
